@@ -1,0 +1,143 @@
+---
+title: "Integrated PS2 and HW2 Q2b Analysis"
+author: "zhuoranh-sketch"
+date: "`r format(Sys.time(), '%Y-%m-%d')`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 5)
+library(Matrix)
+library(gamlr)
+set.seed(0)
+```
+
+## Data loading
+
+```{r load-data}
+# Prefer to source a helper script if available
+if (file.exists("read_onlinespending.R")) {
+  source("read_onlinespending.R")
+} else {
+  # Try several likely locations for the three files
+  total_spend_paths <- c(
+    "data/browser-totalspend.csv",
+    "browser-totalspend.csv",
+    "~/Desktop/econ570/data sets/browser-totalspend.csv",
+    "Desktop/econ570/data sets/browser-totalspend.csv"
+  )
+  domains_paths <- c(
+    "data/browser-domains.csv",
+    "browser-domains.csv",
+    "~/Desktop/econ570/data sets/browser-domains.csv",
+    "Desktop/econ570/data sets/browser-domains.csv"
+  )
+  sites_paths <- c(
+    "data/browser-sites.txt",
+    "browser-sites.txt",
+    "~/Desktop/econ570/data sets/browser-sites.txt",
+    "Desktop/econ570/data sets/browser-sites.txt"
+  )
+
+  find_path <- function(paths) {
+    for (p in paths) {
+      if (file.exists(p)) return(normalizePath(p))
+    }
+    return(NULL)
+  }
+
+  tpath <- find_path(total_spend_paths)
+  dpath <- find_path(domains_paths)
+  spath <- find_path(sites_paths)
+
+  if (is.null(tpath) || is.null(dpath) || is.null(spath)) {
+    stop("Required data files not found. Place files in data/ or adjust paths.")
+  }
+
+  browser_totalspend <- read.csv(tpath)
+  web <- read.csv(dpath)
+  sitenames <- scan(spath, what = "character", quiet = TRUE)
+
+  yspend <- browser_totalspend$spend
+
+  web$site <- factor(web$site, levels = 1:length(sitenames), labels = sitenames)
+  web$id <- factor(web$id, levels = 1:length(unique(web$id)))
+  machinetotals <- as.vector(tapply(web$visits, web$id, sum))
+  visitpercent <- 100 * web$visits / machinetotals[web$id]
+
+  xweb <- sparseMatrix(i = as.numeric(web$id),
+                       j = as.numeric(web$site),
+                       x = visitpercent,
+                       dims = c(nlevels(web$id), nlevels(web$site)),
+                       dimnames = list(id = levels(web$id), site = levels(web$site)))
+
+  cat("Constructed xweb with dimensions:", dim(xweb), "\n")
+}
+```
+
+## Prepare response variable
+
+```{r prepare-y}
+stopifnot(exists("yspend"), exists("xweb"))
+# Avoid log(0)
+eps <- 1e-6
+y_log <- log(pmax(yspend, eps))
+```
+
+## Estimation sample and 5-fold CV Lasso
+
+```{r fit-model, fig.cap="5-Fold CV Lasso on Estimation Sample (n = 8000)"}
+N <- length(y_log)
+n_est <- 8000
+if (N < n_est) stop("N < 8000; reduce n_est or provide full dataset.")
+
+set.seed(0)
+est_idx <- sample(1:N, n_est, replace = FALSE)
+hold_idx <- setdiff(1:N, est_idx)
+
+X_est <- xweb[est_idx, ]
+y_est <- y_log[est_idx]
+
+X_hold <- xweb[hold_idx, ]
+y_hold <- y_log[hold_idx]
+
+cv_fit <- cv.gamlr(X_est, y_est, nfold = 5)
+plot(cv_fit)
+```
+
+## Evaluation: in-sample and holdout MSE, sparsity
+
+```{r evaluate}
+lambda_min <- cv_fit$lambda.min
+
+# Predictions and MSE
+yhat_est <- as.numeric(predict(cv_fit, X_est, select = "min"))
+mse_in_sample <- mean((y_est - yhat_est)^2)
+
+yhat_hold <- as.numeric(predict(cv_fit, X_hold, select = "min"))
+mse_hold <- mean((y_hold - yhat_hold)^2)
+
+cat(sprintf("In-sample prediction MSE (lambda_min): %.6f\n", mse_in_sample))
+cat(sprintf("Holdout prediction MSE (lambda_min): %.6f\n", mse_hold))
+
+# Sparsity
+gfit <- cv_fit$gamlr
+if (!is.null(gfit)) {
+  coefs_min <- coef(gfit, s = cv_fit$lambda.min)
+  nz_min <- sum(coefs_min != 0) - 1
+  cat("Nonzero coefficients at lambda_min (excluding intercept):", nz_min, "\n")
+}
+```
+
+## Optional: top coefficients
+
+```{r top-coefs}
+if (!is.null(gfit)) {
+  coef_vec <- as.matrix(coefs_min)
+  rownames(coef_vec) <- rownames(coefs_min)
+  coef_df <- data.frame(name = rownames(coef_vec), coef = as.numeric(coef_vec))
+  coef_df <- coef_df[coef_df$name != "(Intercept)", ]
+  coef_df <- coef_df[order(-abs(coef_df$coef)), ]
+  head(coef_df, 20)
+}
+```
